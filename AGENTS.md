@@ -21,7 +21,8 @@
 
 ### 検証
 
-- 完了を報告する前に `local-ci run .`（設定は `local-ci plan .` で確認） を実行し、全件の成功を確認する。失敗、skip、空のテストは合格としない。
+- 完了を報告する前に `local-ci run .` を実行し、全件の成功を確認する。失敗、skip、空のテストは合格としない。
+- 設定は `local-ci plan .` で確認する。
 - テストは development-hub のテスト標準（docs/testing-standard.md）に従い、static（lint・format・型・秘密情報）→ unit（カバレッジ下限あり）→ api（外部通信はモックかローカルのフェイク）→ e2e の順に実行する。前の段階が失敗したら止める。段階を飛ばすときは、理由を local-ci 設定の skip_reason と docs/TESTING.md の両方に記録する。
 - GitHub Actions の無料枠に依存しない。既定の検証は local-ci（https://github.com/Y-Kanekoo/local-ci）でローカルに行う。
 - 既存テストを削除・弱体化・skip化しない。エージェントの差分は agent-change-verifier の `acv check --base origin/main` で確認する。
