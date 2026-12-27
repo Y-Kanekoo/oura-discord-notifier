@@ -27,6 +27,16 @@ jobs:
       - name: Lint with ruff
         run: |
           ruff check src/ tests/
+          ruff format --check src/ tests/
+
+      - name: Audit dependencies with pip-audit
+        run: |
+          python -m venv /tmp/audit-venv
+          /tmp/audit-venv/bin/pip install --quiet pip-audit
+          python -m pip freeze > /tmp/frozen-requirements.txt
+          # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): pillow 13.0.0 に上流修正版未公開（PIL.ImageMath / 外部 TIFF 未使用）。
+          # 修正版公開後に --ignore-vuln を削除すること。
+          /tmp/audit-venv/bin/pip-audit -r /tmp/frozen-requirements.txt --no-deps --disable-pip --ignore-vuln CVE-2026-137940
 
       - name: Run tests with coverage
         run: |
