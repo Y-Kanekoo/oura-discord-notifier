@@ -77,8 +77,8 @@ class HealthCog(commands.Cog):
 
                 embeds = []
                 for i in range(days):
-                    target_date = today - timedelta(days=i + 1)
-                    date_key = target_date.isoformat()
+                    day_date = today - timedelta(days=i + 1)
+                    date_key = day_date.isoformat()
                     sleep_data = sleep_map.get(date_key)
                     sleep_details = details_map.get(date_key)
                     if sleep_data:

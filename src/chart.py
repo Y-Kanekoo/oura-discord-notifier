@@ -5,7 +5,7 @@ import os
 import platform
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 if "MPLCONFIGDIR" not in os.environ:
     config_dir = Path(__file__).parent.parent / "data" / ".matplotlib"
@@ -83,7 +83,7 @@ def _configure_date_xaxis(ax: Axes, date_nums: list[float], divisor: int, *, rot
         ax.tick_params(axis="x", labelrotation=45)
 
 
-def _add_legend_if_any(ax: Axes, *, loc: str, fontsize: Optional[int] = None) -> None:
+def _add_legend_if_any(ax: Axes, *, loc: Literal["upper left", "upper right"], fontsize: Optional[int] = None) -> None:
     """凡例ラベル付きハンドルが存在する場合のみ legend を描画する"""
     handles, _ = ax.get_legend_handles_labels()
     if not handles:
