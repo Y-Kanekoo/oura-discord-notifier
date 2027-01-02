@@ -658,6 +658,31 @@ class TestDiscordClientHardening:
         for payload in sent_payloads:
             assert sum(_embed_char_count(e) for e in payload["embeds"]) <= 6000
 
+    def test_send_health_report_shared_total_retry_budget(self, monkeypatch):
+        sleeps: list[float] = []
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        responses = iter(
+            [
+                _make_http_response(429, b'{"retry_after": 4.0}'),
+                _make_http_response(204),
+                _make_http_response(429, b'{"retry_after": 2.0}'),
+            ]
+        )
+        post = Mock(side_effect=lambda *a, **k: next(responses))
+        monkeypatch.setattr(requests, "post", post)
+
+        client = DiscordClient(
+            "https://example.invalid/hook",
+            max_retries=3,
+            max_retry_wait=10.0,
+            total_retry_wait_budget=5.0,
+        )
+        sections = [{"title": f"S{i}", "description": "X" * 2500} for i in range(3)]
+        assert client.send_health_report("Title", sections) is False
+        # 1バッチ目で 4.0s 消費 → 2バッチ目は残予算 1.0s < 2.0s のため即中断
+        assert sleeps == [4.0]
+        assert post.call_count == 3
+
 
 # =============================================================================
 # H-06 / G7 / G8 / G9 / G14 / S2 / S3: OuraClient Pagination, Retry-After & D8
@@ -687,7 +712,7 @@ def local_oura_server(monkeypatch, loopback_port_guard):
     ]
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
             recorded.append((parsed.path, query))
@@ -701,7 +726,7 @@ def local_oura_server(monkeypatch, loopback_port_guard):
             if body:
                 self.wfile.write(body)
 
-        def log_message(self, format: str, *args) -> None:  # noqa: A002
+        def log_message(self, format: str, *args) -> None:
             return
 
     server = _LoopbackServer(("127.0.0.1", 0), Handler)
@@ -1236,6 +1261,7 @@ class TestEnvSleepAndSchedulerHardening:
         mock_run_sync_single = AsyncMock(side_effect=[{"score": 82, "day": "2026-02-17"}, None])
         with (
             patch("cogs.health.get_jst_today", return_value=date(2026, 2, 23)),
+            patch("bot_utils.get_jst_today", return_value=date(2026, 2, 23)),
             patch("cogs.health.get_oura_client", return_value=oura),
             patch("cogs.health.run_sync", new=mock_run_sync_single),
         ):
