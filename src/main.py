@@ -5,6 +5,7 @@ import os
 import sys
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -57,8 +58,9 @@ def _report_error(discord: DiscordClient | None, slot: str, error: Exception) ->
 
 
 def get_env_var(name: str, default: str | None = None) -> str:
-    """環境変数を取得"""
-    value = os.environ.get(name, default)
+    """環境変数を取得（空文字・空白のみは未設定としてデフォルトへフォールバック）"""
+    raw = os.environ.get(name)
+    value = raw.strip() if raw is not None and raw.strip() else default
     if value is None:
         logger.error("環境変数 %s が設定されていません", name)
         sys.exit(1)
@@ -73,7 +75,12 @@ def get_jst_hour() -> int:
 def get_oura_client() -> OuraClient:
     """実行時の OAuth トークンを解決する。"""
     resolver = TokenResolver.from_environment()
-    return OuraClient(resolver.resolve(), token_resolver=resolver)
+    return OuraClient(
+        resolver.resolve(),
+        token_resolver=resolver,
+        max_retry_wait=30.0,
+        total_retry_wait_budget=120.0,
+    )
 
 
 # =============================================================================
@@ -97,29 +104,33 @@ def send_morning_report() -> bool:
 
         logger.info("朝通知のデータを取得中: %s", today)
 
-        data = {
-            "sleep": oura.get_sleep(today),  # 当日朝までの睡眠
-            "sleep_details": oura.get_sleep_details(today),
-            "readiness": oura.get_readiness(today),
-            "date": today.isoformat(),
-        }
+        sleep_data: dict[str, Any] | None = oura.get_sleep(today)  # 当日朝までの睡眠
+        sleep_details: dict[str, Any] | None = oura.get_sleep_details(today)
+        readiness_data: dict[str, Any] | None = oura.get_readiness(today)
 
         # データがない場合は前日を試す（各項目を個別にチェック）
-        if not data["sleep"]:
-            data["sleep"] = oura.get_sleep(yesterday)
-        if not data["sleep_details"]:
-            data["sleep_details"] = oura.get_sleep_details(yesterday)
-        if not data["readiness"]:
-            data["readiness"] = oura.get_readiness(yesterday)
+        if not sleep_data:
+            sleep_data = oura.get_sleep(yesterday)
+        if not sleep_details:
+            sleep_details = oura.get_sleep_details(yesterday)
+        if not readiness_data:
+            readiness_data = oura.get_readiness(yesterday)
+
+        data: dict[str, Any] = {
+            "sleep": sleep_data,
+            "sleep_details": sleep_details,
+            "readiness": readiness_data,
+            "date": today.isoformat(),
+        }
 
         # 前日データを取得（比較用）
         logger.info("前日データを取得中（比較用）")
         prev_data = {
             "sleep": oura.get_sleep(yesterday)
-            if data["sleep"] and data["sleep"].get("day") == today.isoformat()
+            if sleep_data and sleep_data.get("day") == today.isoformat()
             else oura.get_sleep(two_days_ago),
             "readiness": oura.get_readiness(yesterday)
-            if data["readiness"] and data["readiness"].get("day") == today.isoformat()
+            if readiness_data and readiness_data.get("day") == today.isoformat()
             else oura.get_readiness(two_days_ago),
         }
 
@@ -213,7 +224,7 @@ def send_night_report() -> bool:
     discord = None
     try:
         discord_webhook = get_env_var("DISCORD_WEBHOOK_URL")
-        target_wake_time = os.environ.get("TARGET_WAKE_TIME", "07:00")
+        target_wake_time = get_env_var("TARGET_WAKE_TIME", "07:00")
 
         oura = get_oura_client()
         discord = DiscordClient(discord_webhook)
