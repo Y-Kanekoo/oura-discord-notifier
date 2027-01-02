@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import threading
 from datetime import date, time, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -41,8 +42,10 @@ class _SettingsProxy:
 
 settings = _SettingsProxy()
 
-# OuraClient インスタンス（遅延初期化）
+# OuraClient / TokenResolver インスタンス（遅延初期化・失敗時クールダウン保持）
 _oura_client: Optional[OuraClient] = None
+_token_resolver: Optional[TokenResolver] = None
+_oura_client_lock = threading.RLock()
 
 
 def get_jst_now():
@@ -58,12 +61,27 @@ def get_jst_today() -> date:
 
 
 def get_oura_client() -> OuraClient:
-    """OuraClient のシングルトン取得"""
-    global _oura_client
-    if _oura_client is None:
-        resolver = TokenResolver.from_environment()
-        _oura_client = OuraClient(resolver.resolve(), token_resolver=resolver)
-    return _oura_client
+    """OuraClient のシングルトン取得（起動時リフレッシュ失敗のクールダウンも維持）"""
+    global _oura_client, _token_resolver
+    with _oura_client_lock:
+        if _oura_client is None:
+            fresh_resolver = TokenResolver.from_environment()
+            if (
+                _token_resolver is not None
+                and fresh_resolver.refresh_token is not None
+                and _token_resolver.refresh_token == fresh_resolver.refresh_token
+                and _token_resolver.client_id == fresh_resolver.client_id
+                and _token_resolver.client_secret == fresh_resolver.client_secret
+                and _token_resolver.access_token == fresh_resolver.access_token
+                and _token_resolver.expires_at == fresh_resolver.expires_at
+            ):
+                resolver = _token_resolver
+            else:
+                resolver = fresh_resolver
+                _token_resolver = resolver
+            token = resolver.resolve()
+            _oura_client = OuraClient(token, token_resolver=resolver, max_retry_wait=20.0)
+        return _oura_client
 
 
 def parse_date(date_str: str, default_date: Optional[date] = None) -> date:
@@ -100,12 +118,18 @@ def parse_date(date_str: str, default_date: Optional[date] = None) -> date:
     # N日前
     m = re.match(r"(\d+)日前", s)
     if m:
-        return today - timedelta(days=int(m.group(1)))
+        try:
+            return today - timedelta(days=int(m.group(1)))
+        except OverflowError:
+            raise ValueError("日付の範囲が不正です") from None
 
     # -N 形式
     m = re.match(r"^-(\d+)$", s)
     if m:
-        return today - timedelta(days=int(m.group(1)))
+        try:
+            return today - timedelta(days=int(m.group(1)))
+        except OverflowError:
+            raise ValueError("日付の範囲が不正です") from None
 
     # N月D日 形式
     m = re.match(r"(\d{1,2})月(\d{1,2})日?", s)

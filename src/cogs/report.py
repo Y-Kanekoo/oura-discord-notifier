@@ -1,5 +1,7 @@
 """レポート・分析コマンド"""
 
+import asyncio
+import logging
 from datetime import date, timedelta
 from typing import Optional
 
@@ -17,11 +19,24 @@ from bot_utils import (
     settings,
 )
 from chart import generate_combined_chart, generate_score_chart, generate_steps_chart
+from diagnostics import format_bot_error_reply, safe_diagnostic
 from formatter import (
     format_morning_report,
     format_night_report,
     format_noon_report,
 )
+
+logger = logging.getLogger(__name__)
+
+_INVALID_DATE_MESSAGE = ":x: 日付形式が不正です。例: `今日`, `昨日`, `1/1`, `01-02`, `2026-01-02`"
+
+
+async def _send_safe_followup(interaction: discord.Interaction, message: str, operation: str) -> None:
+    """except ブロック外から安全にエラー応答を送る"""
+    try:
+        await interaction.followup.send(message)
+    except Exception as reply_exc:
+        logger.warning("%s", safe_diagnostic(reply_exc, provider="discord", operation=operation))
 
 
 class ReportCog(commands.Cog):
@@ -43,17 +58,19 @@ class ReportCog(commands.Cog):
         """レポートを送信"""
         await interaction.response.defer()
 
+        error_reply: Optional[str] = None
         try:
             oura = get_oura_client()
+            today = get_jst_today()
 
             if report_type == "morning":
-                data = await run_sync(oura.get_all_daily_data, get_jst_today())
+                data = await run_sync(oura.get_all_daily_data, today)
                 title, sections = format_morning_report(data)
 
             elif report_type == "noon":
-                activity = await run_sync(oura.get_activity, get_jst_today())
-                sleep = await run_sync(oura.get_sleep, get_jst_today())
-                sleep_details = await run_sync(oura.get_sleep_details, get_jst_today())
+                activity = await run_sync(oura.get_activity, today)
+                sleep = await run_sync(oura.get_sleep, today)
+                sleep_details = await run_sync(oura.get_sleep_details, today)
                 goal = settings.get_steps_goal()
 
                 title, sections, should_send = format_noon_report(
@@ -64,9 +81,9 @@ class ReportCog(commands.Cog):
                     return
 
             elif report_type == "night":
-                readiness = await run_sync(oura.get_readiness, get_jst_today())
-                sleep = await run_sync(oura.get_sleep, get_jst_today())
-                activity = await run_sync(oura.get_activity, get_jst_today())
+                readiness = await run_sync(oura.get_readiness, today)
+                sleep = await run_sync(oura.get_sleep, today)
+                activity = await run_sync(oura.get_activity, today)
                 title, sections = format_night_report(readiness, sleep, activity)
 
             else:
@@ -77,21 +94,27 @@ class ReportCog(commands.Cog):
             embeds = [create_embed_from_section(section) for section in sections]
             await interaction.followup.send(content=title, embeds=embeds)
 
-        except Exception as e:
-            await interaction.followup.send(f":x: エラーが発生しました: {str(e)}")
+        except Exception as exc:
+            diagnostic, error_reply = format_bot_error_reply(exc, "report")
+            logger.warning("%s", diagnostic)
+
+        if error_reply is not None:
+            await _send_safe_followup(interaction, error_reply, "report")
 
     @app_commands.command(name="advice", description="今日のアドバイスを取得します")
     async def advice_command(self, interaction: discord.Interaction):
         """アドバイスを表示"""
         await interaction.response.defer()
 
+        error_reply: Optional[str] = None
         try:
             oura = get_oura_client()
+            today = get_jst_today()
 
             # 今日のデータを取得
-            readiness = await run_sync(oura.get_readiness, get_jst_today())
-            sleep = await run_sync(oura.get_sleep, get_jst_today())
-            activity = await run_sync(oura.get_activity, get_jst_today())
+            readiness = await run_sync(oura.get_readiness, today)
+            sleep = await run_sync(oura.get_sleep, today)
+            activity = await run_sync(oura.get_activity, today)
 
             readiness_score = readiness.get("score") if readiness else None
             sleep_score = sleep.get("score") if sleep else None
@@ -114,20 +137,24 @@ class ReportCog(commands.Cog):
             )
 
             # データサマリー
-            if readiness_score or sleep_score or steps:
-                summary = []
-                if readiness_score:
-                    summary.append(f"Readiness: {readiness_score}")
-                if sleep_score:
-                    summary.append(f"睡眠: {sleep_score}")
-                if steps:
-                    summary.append(f"歩数: {steps:,}")
+            summary = []
+            if readiness_score is not None:
+                summary.append(f"Readiness: {readiness_score}")
+            if sleep_score is not None:
+                summary.append(f"睡眠: {sleep_score}")
+            if steps is not None:
+                summary.append(f"歩数: {steps:,}")
+            if summary:
                 embed.set_footer(text=" | ".join(summary))
 
             await interaction.followup.send(embed=embed)
 
-        except Exception as e:
-            await interaction.followup.send(f":x: エラーが発生しました: {str(e)}")
+        except Exception as exc:
+            diagnostic, error_reply = format_bot_error_reply(exc, "advice")
+            logger.warning("%s", diagnostic)
+
+        if error_reply is not None:
+            await _send_safe_followup(interaction, error_reply, "advice")
 
     @app_commands.command(name="week", description="過去7日間のスコアとトレンドを表示します")
     @app_commands.describe(date_str="終了日（例: 今日, 昨日, 2024-01-01）。省略時は今日までの7日間")
@@ -135,102 +162,115 @@ class ReportCog(commands.Cog):
         """週間サマリーと先週比トレンド"""
         await interaction.response.defer()
 
+        error_reply: Optional[str] = None
         try:
-            oura = get_oura_client()
+            today = get_jst_today()
+            end_date: Optional[date] = today
+            if date_str:
+                try:
+                    end_date = parse_date(date_str, today)
+                except ValueError:
+                    end_date = None
+                    error_reply = _INVALID_DATE_MESSAGE
 
-            end_date = parse_date(date_str, get_jst_today()) if date_str else get_jst_today()
-            weekly = await run_sync(oura.get_weekly_data, end_date)
+            if end_date is not None:
+                oura = get_oura_client()
+                weekly = await run_sync(oura.get_weekly_data, end_date)
 
-            # 先週分も取得（比較用）
-            prev_weekly = await run_sync(oura.get_weekly_data, end_date - timedelta(days=7))
+                # 先週分も取得（比較用）
+                prev_weekly = await run_sync(oura.get_weekly_data, end_date - timedelta(days=7))
 
-            start_date = date.fromisoformat(weekly["start_date"])
-            end_date_parsed = date.fromisoformat(weekly["end_date"])
+                start_date = date.fromisoformat(weekly["start_date"])
+                end_date_parsed = date.fromisoformat(weekly["end_date"])
 
-            title = f":calendar: 週間サマリー ({start_date.month}/{start_date.day} ~ {end_date_parsed.month}/{end_date_parsed.day})"
+                title = f":calendar: 週間サマリー ({start_date.month}/{start_date.day} ~ {end_date_parsed.month}/{end_date_parsed.day})"
 
-            # 日別サマリー
-            lines: list[str] = []
-            for day in weekly["daily_data"]:
-                d = date.fromisoformat(day["date"])
-                sleep_score = day.get("sleep_score")
-                readiness_score = day.get("readiness_score")
-                activity_score = day.get("activity_score")
-                steps = day.get("steps")
+                # 日別サマリー
+                lines: list[str] = []
+                for day in weekly["daily_data"]:
+                    d = date.fromisoformat(day["date"])
+                    sleep_score = day.get("sleep_score")
+                    readiness_score = day.get("readiness_score")
+                    activity_score = day.get("activity_score")
+                    steps = day.get("steps")
 
-                parts = []
-                if sleep_score is not None:
-                    parts.append(f"睡眠 {sleep_score}")
-                if readiness_score is not None:
-                    parts.append(f"Readiness {readiness_score}")
-                if activity_score is not None:
-                    parts.append(f"活動 {activity_score}")
-                if steps is not None:
-                    parts.append(f"歩数 {steps:,}")
+                    parts = []
+                    if sleep_score is not None:
+                        parts.append(f"睡眠 {sleep_score}")
+                    if readiness_score is not None:
+                        parts.append(f"Readiness {readiness_score}")
+                    if activity_score is not None:
+                        parts.append(f"活動 {activity_score}")
+                    if steps is not None:
+                        parts.append(f"歩数 {steps:,}")
 
-                if parts:
-                    lines.append(f"**{d.month}/{d.day}**: " + " / ".join(parts))
+                    if parts:
+                        lines.append(f"**{d.month}/{d.day}**: " + " / ".join(parts))
 
-            averages = weekly.get("averages", {})
-            totals = weekly.get("totals", {})
+                averages = weekly.get("averages", {})
+                totals = weekly.get("totals", {})
 
-            desc_lines: list[str] = []
-            if averages.get("sleep") is not None:
-                desc_lines.append(f"睡眠スコア平均: {averages['sleep']:.1f}")
-            if averages.get("readiness") is not None:
-                desc_lines.append(f"Readiness平均: {averages['readiness']:.1f}")
-            if averages.get("activity") is not None:
-                desc_lines.append(f"活動スコア平均: {averages['activity']:.1f}")
-            if averages.get("steps") is not None:
-                desc_lines.append(f"平均歩数: {averages['steps']:.0f} 歩")
-            if totals.get("steps") is not None:
-                desc_lines.append(f"合計歩数: {totals['steps']:,} 歩")
+                desc_lines: list[str] = []
+                if averages.get("sleep") is not None:
+                    desc_lines.append(f"睡眠スコア平均: {averages['sleep']:.1f}")
+                if averages.get("readiness") is not None:
+                    desc_lines.append(f"Readiness平均: {averages['readiness']:.1f}")
+                if averages.get("activity") is not None:
+                    desc_lines.append(f"活動スコア平均: {averages['activity']:.1f}")
+                if averages.get("steps") is not None:
+                    desc_lines.append(f"平均歩数: {averages['steps']:.0f} 歩")
+                if totals.get("steps") is not None:
+                    desc_lines.append(f"合計歩数: {totals['steps']:,} 歩")
 
-            embed = discord.Embed(
-                title=title,
-                description="\n".join(desc_lines) if desc_lines else None,
-                color=0x00D4AA,
-            )
-
-            if lines:
-                embed.add_field(
-                    name=":spiral_calendar_pad: 日別スコア",
-                    value="\n".join(lines),
-                    inline=False,
+                embed = discord.Embed(
+                    title=title,
+                    description="\n".join(desc_lines) if desc_lines else None,
+                    color=0x00D4AA,
                 )
 
-            # 先週比
-            prev_avg = prev_weekly.get("averages", {}) if prev_weekly else {}
-            trend_lines: list[str] = []
-            for key, label in (
-                ("sleep", "睡眠"),
-                ("readiness", "Readiness"),
-                ("activity", "活動"),
-                ("steps", "歩数"),
-            ):
-                cur = averages.get(key)
-                prev = prev_avg.get(key)
-                if cur is not None and prev is not None:
-                    diff = cur - prev
-                    sign = "+" if diff >= 0 else ""
-                    unit = "pt" if key != "steps" else "歩"
-                    trend_lines.append(
-                        f"{label}: {cur:.1f} ({sign}{diff:.1f}{unit} vs 先週)"
-                    ) if key != "steps" else trend_lines.append(f"{label}: {cur:.0f} ({sign}{diff:.0f}{unit} vs 先週)")
+                if lines:
+                    embed.add_field(
+                        name=":spiral_calendar_pad: 日別スコア",
+                        value="\n".join(lines),
+                        inline=False,
+                    )
 
-            if trend_lines:
-                embed.add_field(
-                    name=":chart_with_upwards_trend: 先週との比較",
-                    value="\n".join(trend_lines),
-                    inline=False,
-                )
+                # 先週比
+                prev_avg = prev_weekly.get("averages", {}) if prev_weekly else {}
+                trend_lines: list[str] = []
+                for key, label in (
+                    ("sleep", "睡眠"),
+                    ("readiness", "Readiness"),
+                    ("activity", "活動"),
+                    ("steps", "歩数"),
+                ):
+                    cur = averages.get(key)
+                    prev = prev_avg.get(key)
+                    if cur is not None and prev is not None:
+                        diff = cur - prev
+                        sign = "+" if diff >= 0 else ""
+                        unit = "pt" if key != "steps" else "歩"
+                        trend_lines.append(
+                            f"{label}: {cur:.1f} ({sign}{diff:.1f}{unit} vs 先週)"
+                        ) if key != "steps" else trend_lines.append(
+                            f"{label}: {cur:.0f} ({sign}{diff:.0f}{unit} vs 先週)"
+                        )
 
-            await interaction.followup.send(embed=embed)
+                if trend_lines:
+                    embed.add_field(
+                        name=":chart_with_upwards_trend: 先週との比較",
+                        value="\n".join(trend_lines),
+                        inline=False,
+                    )
 
-        except ValueError as e:
-            await interaction.followup.send(f":x: 日付形式が不正です: {str(e)}")
-        except Exception as e:
-            await interaction.followup.send(f":x: エラーが発生しました: {str(e)}")
+                await interaction.followup.send(embed=embed)
+
+        except Exception as exc:
+            diagnostic, error_reply = format_bot_error_reply(exc, "week")
+            logger.warning("%s", diagnostic)
+
+        if error_reply is not None:
+            await _send_safe_followup(interaction, error_reply, "week")
 
     @app_commands.command(name="month", description="過去30日間のサマリーを表示します")
     @app_commands.describe(days="集計日数（デフォルト: 30日）")
@@ -238,22 +278,21 @@ class ReportCog(commands.Cog):
         """月間サマリーを表示"""
         await interaction.response.defer()
 
+        error_reply: Optional[str] = None
         try:
             oura = get_oura_client()
 
-            # 日数制限
-            days = max(7, min(days, 90))
+            # 日数制限（None の場合はデフォルト 30 日）
+            resolved_days = max(7, min(30 if days is None else days, 90))
 
-            monthly = await run_sync(oura.get_monthly_data, days=days)
+            monthly = await run_sync(oura.get_monthly_data, end_date=get_jst_today(), days=resolved_days)
             stats = monthly.get("stats", {})
             totals = monthly.get("totals", {})
 
             start_date = date.fromisoformat(monthly["start_date"])
             end_date = date.fromisoformat(monthly["end_date"])
 
-            title = (
-                f":calendar: {days}日間サマリー ({start_date.month}/{start_date.day} ~ {end_date.month}/{end_date.day})"
-            )
+            title = f":calendar: {resolved_days}日間サマリー ({start_date.month}/{start_date.day} ~ {end_date.month}/{end_date.day})"
 
             embed = discord.Embed(
                 title=title,
@@ -303,7 +342,11 @@ class ReportCog(commands.Cog):
             steps_stats = stats.get("steps", {})
             if steps_stats.get("avg") is not None:
                 goal = settings.get_steps_goal()
-                goal_achieved = sum(1 for d in monthly["daily_data"] if d.get("steps") and d["steps"] >= goal)
+                goal_achieved = sum(
+                    1
+                    for d in monthly["daily_data"]
+                    if d.get("steps") is not None and d["steps"] > 0 and d["steps"] >= goal
+                )
                 embed.add_field(
                     name=":footprints: 歩数",
                     value=(
@@ -318,8 +361,12 @@ class ReportCog(commands.Cog):
 
             await interaction.followup.send(embed=embed)
 
-        except Exception as e:
-            await interaction.followup.send(f":x: エラーが発生しました: {str(e)}")
+        except Exception as exc:
+            diagnostic, error_reply = format_bot_error_reply(exc, "month")
+            logger.warning("%s", diagnostic)
+
+        if error_reply is not None:
+            await _send_safe_followup(interaction, error_reply, "month")
 
     @app_commands.command(name="graph", description="データの推移グラフを表示します")
     @app_commands.describe(
@@ -342,13 +389,14 @@ class ReportCog(commands.Cog):
         """グラフを表示"""
         await interaction.response.defer()
 
+        error_reply: Optional[str] = None
         try:
             oura = get_oura_client()
 
-            # 日数制限
-            days = max(7, min(days, 90))
+            # 日数制限（None の場合はデフォルト 14 日）
+            resolved_days = max(7, min(14 if days is None else days, 90))
 
-            monthly = await run_sync(oura.get_monthly_data, days=days)
+            monthly = await run_sync(oura.get_monthly_data, end_date=get_jst_today(), days=resolved_days)
             daily_data = monthly.get("daily_data", [])
 
             if not daily_data:
@@ -359,22 +407,28 @@ class ReportCog(commands.Cog):
 
             start_date = date.fromisoformat(monthly["start_date"])
             end_date = date.fromisoformat(monthly["end_date"])
-            title = f"{start_date.month}/{start_date.day} ~ {end_date.month}/{end_date.day} ({days}日間)"
+            title = f"{start_date.month}/{start_date.day} ~ {end_date.month}/{end_date.day} ({resolved_days}日間)"
 
-            # グラフ生成
+            # グラフ生成（イベントループをブロックしないよう別スレッドで実行）
             if graph_type == "scores":
-                buf = generate_score_chart(daily_data, title=f"スコア推移 - {title}")
+                buf = await asyncio.to_thread(generate_score_chart, daily_data, title=f"スコア推移 - {title}")
             elif graph_type == "steps":
-                buf = generate_steps_chart(daily_data, goal=goal, title=f"歩数推移 - {title}")
+                buf = await asyncio.to_thread(generate_steps_chart, daily_data, goal=goal, title=f"歩数推移 - {title}")
             else:  # combined
-                buf = generate_combined_chart(daily_data, goal=goal, title=f"月間サマリー - {title}")
+                buf = await asyncio.to_thread(
+                    generate_combined_chart, daily_data, goal=goal, title=f"月間サマリー - {title}"
+                )
 
             # Discordに送信
             file = discord.File(buf, filename="chart.png")
             await interaction.followup.send(file=file)
 
-        except Exception as e:
-            await interaction.followup.send(f":x: エラーが発生しました: {str(e)}")
+        except Exception as exc:
+            diagnostic, error_reply = format_bot_error_reply(exc, "graph")
+            logger.warning("%s", diagnostic)
+
+        if error_reply is not None:
+            await _send_safe_followup(interaction, error_reply, "graph")
 
 
 async def setup(bot: commands.Bot):

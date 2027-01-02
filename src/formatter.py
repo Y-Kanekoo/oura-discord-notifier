@@ -100,10 +100,11 @@ def calculate_target_bedtime(
         return "23:00"
 
 
-def format_duration(seconds: int) -> str:
+def format_duration(seconds: int | float) -> str:
     """秒を「X時間Y分」形式に変換"""
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
+    total_seconds = int(seconds)
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
 
     if hours > 0:
         return f"{hours}時間{minutes}分"
@@ -163,24 +164,37 @@ def format_sleep_section(
             "color": 0x808080,
         }
 
-    score = sleep_data.get("score", 0)
+    score = sleep_data.get("score")
     prev_score = prev_sleep.get("score") if prev_sleep else None
     sleep_date = sleep_data.get("day", "")
     date_label = ""
-    if sleep_date:
+    if isinstance(sleep_date, str) and sleep_date:
         try:
             dt = datetime.fromisoformat(sleep_date)
             date_label = f" ({dt.month}/{dt.day})"
         except (ValueError, AttributeError):
             pass
 
-    # 前日比較を追加
-    comparison = format_comparison(score, prev_score) if prev_score is not None else ""
-    description = f"**スコア: {score}** {get_score_emoji(score)} ({get_score_label(score)}){comparison}"
+    if score is None:
+        description = "**スコア: --** (スコア未算出)"
+        color = 0x808080
+    else:
+        # 前日比較を追加
+        comparison = format_comparison(score, prev_score) if prev_score is not None else ""
+        description = f"**スコア: {score}** {get_score_emoji(score)} ({get_score_label(score)}){comparison}"
 
-    # 週間トレンドを追加
-    if weekly_avg_sleep is not None:
-        description += format_weekly_trend(score, weekly_avg_sleep)
+        # 週間トレンドを追加
+        if weekly_avg_sleep is not None:
+            description += format_weekly_trend(score, weekly_avg_sleep)
+
+        # スコアに応じた色
+        if score >= 85:
+            color = 0x00FF00
+        elif score >= 70:
+            color = 0xFFFF00
+        else:
+            color = 0xFF0000
+
     fields = []
 
     # 詳細データがある場合は実際の睡眠時間を表示
@@ -274,14 +288,6 @@ def format_sleep_section(
                 }
             )
 
-    # スコアに応じた色
-    if score >= 85:
-        color = 0x00FF00
-    elif score >= 70:
-        color = 0xFFFF00
-    else:
-        color = 0xFF0000
-
     return {
         "title": f":zzz: 睡眠{date_label}",
         "description": description,
@@ -303,17 +309,30 @@ def format_readiness_section(
             "color": 0x808080,
         }
 
-    score = readiness_data.get("score", 0)
+    score = readiness_data.get("score")
     prev_score = prev_readiness.get("score") if prev_readiness else None
-    contributors = readiness_data.get("contributors", {})
+    raw_contributors = readiness_data.get("contributors")
+    contributors = raw_contributors if isinstance(raw_contributors, dict) else {}
 
-    # 前日比較を追加
-    comparison = format_comparison(score, prev_score) if prev_score is not None else ""
-    description = f"**スコア: {score}** {get_score_emoji(score)} ({get_score_label(score)}){comparison}"
+    if score is None:
+        description = "**スコア: --** (スコア未算出)"
+        color = 0x808080
+    else:
+        # 前日比較を追加
+        comparison = format_comparison(score, prev_score) if prev_score is not None else ""
+        description = f"**スコア: {score}** {get_score_emoji(score)} ({get_score_label(score)}){comparison}"
 
-    # 週間トレンドを追加
-    if weekly_avg_readiness is not None:
-        description += format_weekly_trend(score, weekly_avg_readiness)
+        # 週間トレンドを追加
+        if weekly_avg_readiness is not None:
+            description += format_weekly_trend(score, weekly_avg_readiness)
+
+        if score >= 85:
+            color = 0x00FF00
+        elif score >= 70:
+            color = 0xFFFF00
+        else:
+            color = 0xFF0000
+
     fields = []
 
     recovery_index = contributors.get("recovery_index")
@@ -346,13 +365,6 @@ def format_readiness_section(
             }
         )
 
-    if score >= 85:
-        color = 0x00FF00
-    elif score >= 70:
-        color = 0xFFFF00
-    else:
-        color = 0xFF0000
-
     return {
         "title": ":zap: Readiness（準備度）",
         "description": description,
@@ -382,7 +394,9 @@ def format_morning_report(
     title = f":sunrise: **おはようございます！** ({date_str})"
 
     readiness = data.get("readiness")
-    readiness_score = readiness.get("score", 70) if readiness else 70
+    raw_readiness_score = readiness.get("score") if isinstance(readiness, dict) else None
+    # 方針判定のみ既存欠損時と同じ 70 を使用し、実測スコア表示には使わない
+    policy_readiness_score = raw_readiness_score if raw_readiness_score is not None else 70
 
     # 前日データを取得
     prev_sleep = prev_data.get("sleep") if prev_data else None
@@ -404,7 +418,7 @@ def format_morning_report(
             prev_readiness,
             weekly_avg_readiness,
         ),
-        format_policy_section(readiness_score),
+        format_policy_section(policy_readiness_score),
     ]
 
     return title, sections
@@ -429,9 +443,9 @@ def format_sleep_summary_section(sleep_data: Optional[dict], sleep_details: Opti
     if not sleep_data:
         return None
 
-    score = sleep_data.get("score", 0)
+    score = sleep_data.get("score")
     sleep_date = sleep_data.get("day", "")
-    date_str = f" ({format_date_jp(sleep_date)})" if sleep_date else ""
+    date_str = f" ({format_date_jp(sleep_date)})" if isinstance(sleep_date, str) and sleep_date else ""
 
     # 睡眠時間を取得
     sleep_time_str = ""
@@ -448,16 +462,20 @@ def format_sleep_summary_section(sleep_data: Optional[dict], sleep_details: Opti
             end_time = format_time_from_iso(bedtime_end)
             time_range = f"\n:clock10: {start_time} → {end_time}"
 
-    description = f"**スコア: {score}** {get_score_emoji(score)}{sleep_time_str}"
+    if score is None:
+        description = f"**スコア: --** (スコア未算出){sleep_time_str}"
+        color = 0x808080
+    else:
+        description = f"**スコア: {score}** {get_score_emoji(score)}{sleep_time_str}"
+        if score >= 85:
+            color = 0x00FF00
+        elif score >= 70:
+            color = 0xFFFF00
+        else:
+            color = 0xFF0000
+
     if time_range:
         description += time_range
-
-    if score >= 85:
-        color = 0x00FF00
-    elif score >= 70:
-        color = 0xFFFF00
-    else:
-        color = 0xFF0000
 
     return {
         "title": f":zzz: 今朝の睡眠{date_str}",
@@ -490,60 +508,60 @@ def format_noon_report(
 
     # 活動データのチェック
     if activity_data:
-        steps = activity_data.get("steps", 0)
+        steps = activity_data.get("steps")
+        if steps is not None:
+            # 13時時点での目標ペースを計算
+            # 活動時間を8:00-23:00（15時間）と仮定
+            # 13:00は活動開始から5時間 = 5/15 = 33%
+            active_hours = 15  # 8:00-23:00
+            hours_since_start = current_hour - 8  # 8時起点
+            if hours_since_start < 0:
+                hours_since_start = 0
+            elif hours_since_start > active_hours:
+                hours_since_start = active_hours
 
-        # 13時時点での目標ペースを計算
-        # 活動時間を8:00-23:00（15時間）と仮定
-        # 13:00は活動開始から5時間 = 5/15 = 33%
-        active_hours = 15  # 8:00-23:00
-        hours_since_start = current_hour - 8  # 8時起点
-        if hours_since_start < 0:
-            hours_since_start = 0
-        elif hours_since_start > active_hours:
-            hours_since_start = active_hours
+            expected_progress = hours_since_start / active_hours
+            expected_steps = int(steps_goal * expected_progress)
 
-        expected_progress = hours_since_start / active_hours
-        expected_steps = int(steps_goal * expected_progress)
+            # 目標ペースの70%未満なら通知（30%以上遅れ）
+            threshold = expected_steps * 0.7
+            activity_behind = steps < threshold
 
-        # 目標ペースの70%未満なら通知（30%以上遅れ）
-        threshold = expected_steps * 0.7
-        activity_behind = steps < threshold
+            if activity_behind:
+                should_send = True
 
-        if activity_behind:
-            should_send = True
+                # 進捗率を計算
+                progress_percent = (steps / steps_goal * 100) if steps_goal > 0 else 0
 
-            # 進捗率を計算
-            progress_percent = (steps / steps_goal * 100) if steps_goal > 0 else 0
+                # 進捗バーを生成（0〜10の範囲にクランプ）
+                bar_length = 10
+                filled = max(0, min(bar_length, int(progress_percent / 10)))
+                bar = "█" * filled + "░" * (bar_length - filled)
 
-            # 進捗バーを生成
-            bar_length = 10
-            filled = int(progress_percent / 10)
-            bar = "█" * filled + "░" * (bar_length - filled)
-
-            sections.append(
-                {
-                    "title": ":footprints: 歩数の進捗",
-                    "description": f"**{steps:,} / {steps_goal:,} 歩** ({progress_percent:.0f}%)\n`{bar}`",
-                    "color": 0xFF9900,  # オレンジ
-                    "fields": [
-                        {
-                            "name": ":chart_with_downwards_trend: 目標ペース",
-                            "value": f"{expected_steps:,} 歩",
-                            "inline": True,
-                        },
-                        {
-                            "name": ":warning: 差分",
-                            "value": f"-{expected_steps - steps:,} 歩",
-                            "inline": True,
-                        },
-                        {
-                            "name": ":bulb: 今すぐできること",
-                            "value": "10分歩く（約1,000歩）",
-                            "inline": False,
-                        },
-                    ],
-                }
-            )
+                sections.append(
+                    {
+                        "title": ":footprints: 歩数の進捗",
+                        "description": f"**{steps:,} / {steps_goal:,} 歩** ({progress_percent:.0f}%)\n`{bar}`",
+                        "color": 0xFF9900,  # オレンジ
+                        "fields": [
+                            {
+                                "name": ":chart_with_downwards_trend: 目標ペース",
+                                "value": f"{expected_steps:,} 歩",
+                                "inline": True,
+                            },
+                            {
+                                "name": ":warning: 差分",
+                                "value": f"-{expected_steps - steps:,} 歩",
+                                "inline": True,
+                            },
+                            {
+                                "name": ":bulb: 今すぐできること",
+                                "value": "10分歩く（約1,000歩）",
+                                "inline": False,
+                            },
+                        ],
+                    }
+                )
 
     if not should_send:
         return "", [], False
@@ -579,8 +597,13 @@ def format_night_report(
     Returns:
         tuple: (タイトル, セクションリスト)
     """
-    readiness_score = readiness_data.get("score", 70) if readiness_data else 70
-    sleep_score = sleep_data.get("score", 70) if sleep_data else 70
+    raw_readiness_score = readiness_data.get("score") if readiness_data else None
+    raw_sleep_score = sleep_data.get("score") if sleep_data else None
+    # しきい値判定のみ欠損時 70 をフォールバックし、表示には未算出 "--" を使う
+    readiness_threshold = raw_readiness_score if raw_readiness_score is not None else 70
+    sleep_threshold = raw_sleep_score if raw_sleep_score is not None else 70
+    readiness_display = str(raw_readiness_score) if raw_readiness_score is not None else "--"
+    sleep_display = str(raw_sleep_score) if raw_sleep_score is not None else "--"
 
     title = ":night_with_stars: **おつかれさまでした！**"
 
@@ -588,39 +611,46 @@ def format_night_report(
 
     # 今日の結果セクション
     if activity_data:
-        steps = activity_data.get("steps", 0)
-        active_calories = activity_data.get("active_calories", 0)
-        activity_score = activity_data.get("score", 0)
+        steps = activity_data.get("steps")
+        active_calories = activity_data.get("active_calories")
+        activity_score = activity_data.get("score")
 
-        # 前日比較
-        prev_activity_score = prev_activity.get("score") if prev_activity else None
-        comparison = format_comparison(activity_score, prev_activity_score) if prev_activity_score else ""
+        if activity_score is None:
+            activity_desc = "**活動スコア: --** (スコア未算出)"
+        else:
+            # 前日比較
+            prev_activity_score = prev_activity.get("score") if prev_activity else None
+            comparison = (
+                format_comparison(activity_score, prev_activity_score) if prev_activity_score is not None else ""
+            )
 
-        # 週間トレンド
-        weekly_avg_activity = weekly_averages.get("activity") if weekly_averages else None
-        trend = ""
-        if weekly_avg_activity is not None:
-            trend = format_weekly_trend(activity_score, weekly_avg_activity)
+            # 週間トレンド
+            weekly_avg_activity = weekly_averages.get("activity") if weekly_averages else None
+            trend = ""
+            if weekly_avg_activity is not None:
+                trend = format_weekly_trend(activity_score, weekly_avg_activity)
+
+            activity_desc = f"**活動スコア: {activity_score}** {get_score_emoji(activity_score)}{comparison}{trend}"
 
         sections.append(
             {
                 "title": ":bar_chart: 今日の結果",
-                "description": f"**活動スコア: {activity_score}** {get_score_emoji(activity_score)}{comparison}{trend}",
+                "description": activity_desc,
                 "color": 0x3498DB,  # 青
                 "fields": [
                     {
                         "name": ":footprints: 歩数",
-                        "value": f"{steps:,} 歩",
+                        "value": f"{steps:,} 歩" if steps is not None else "--",
                         "inline": True,
                     },
                     {
                         "name": ":fire: アクティブカロリー",
-                        "value": f"{active_calories:,} kcal",
+                        "value": f"{active_calories:,} kcal" if active_calories is not None else "--",
                         "inline": True,
                     },
                     {
                         "name": ":zap: Readiness",
-                        "value": f"{readiness_score}",
+                        "value": readiness_display,
                         "inline": True,
                     },
                 ],
@@ -631,12 +661,12 @@ def format_night_report(
     target_bedtime = calculate_target_bedtime(target_wake_time, sleep_hours=7.5)
 
     # 減速リマインダーセクション
-    if readiness_score < 70 or sleep_score < 70:
+    if readiness_threshold < 70 or sleep_threshold < 70:
         # 疲れている時は早めに（+30分早く）
         early_bedtime = calculate_target_bedtime(target_wake_time, sleep_hours=8.0)
         reminder_desc = (
             ":warning: **今日は早めに就寝を推奨**\n"
-            f"Readiness: {readiness_score} / 昨夜の睡眠: {sleep_score}\n\n"
+            f"Readiness: {readiness_display} / 昨夜の睡眠: {sleep_display}\n\n"
             "**:crescent_moon: 今すぐやること**\n"
             ":one: スマホ・PCをオフ\n"
             ":two: 照明を暗くする\n"
