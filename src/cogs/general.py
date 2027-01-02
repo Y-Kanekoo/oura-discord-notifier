@@ -1,6 +1,8 @@
 """ヘルプ・自然言語対応"""
 
+import logging
 import re
+from typing import Optional
 
 import discord
 from discord.ext import commands
@@ -13,6 +15,7 @@ from bot_utils import (
     run_sync,
     settings,
 )
+from diagnostics import format_bot_error_reply, safe_diagnostic
 from formatter import (
     format_morning_report,
     format_night_report,
@@ -21,6 +24,8 @@ from formatter import (
     format_sleep_section,
     get_score_emoji,
 )
+
+logger = logging.getLogger(__name__)
 
 # パターン定義
 PATTERNS = [
@@ -157,12 +162,14 @@ class GeneralCog(commands.Cog):
 
     async def _dispatch_handler(self, message: discord.Message, handler_type: str, content: str, match):
         """ハンドラータイプに応じて処理を振り分け"""
+        error_reply: Optional[str] = None
         try:
             oura = get_oura_client()
 
             if handler_type == "sleep":
-                sleep_data = await run_sync(oura.get_sleep, get_jst_today())
-                sleep_details = await run_sync(oura.get_sleep_details, get_jst_today())
+                today = get_jst_today()
+                sleep_data = await run_sync(oura.get_sleep, today)
+                sleep_details = await run_sync(oura.get_sleep_details, today)
                 if not sleep_data:
                     await message.reply(":warning: 睡眠データがありません")
                     return
@@ -181,10 +188,10 @@ class GeneralCog(commands.Cog):
 
             elif handler_type == "steps":
                 activity = await run_sync(oura.get_activity, get_jst_today())
-                if not activity:
+                if not activity or activity.get("steps") is None:
                     await message.reply(":warning: 今日の活動データがまだありません")
                     return
-                steps = activity.get("steps", 0)
+                steps = activity["steps"]
                 goal = settings.get_steps_goal()
                 progress = (steps / goal * 100) if goal > 0 else 0
                 await message.reply(f":footprints: 今日の歩数: **{steps:,}** / {goal:,} 歩 ({progress:.0f}%)")
@@ -194,11 +201,14 @@ class GeneralCog(commands.Cog):
                 if not activity:
                     await message.reply(":warning: 今日の活動データがまだありません")
                     return
-                score = activity.get("score", 0)
-                steps = activity.get("steps", 0)
-                await message.reply(
-                    f":running: 活動スコア: **{score}** {get_score_emoji(score)}\n:footprints: 歩数: {steps:,} 歩"
-                )
+                score = activity.get("score")
+                steps = activity.get("steps")
+                if score is None:
+                    score_text = "**--** (スコア未算出)"
+                else:
+                    score_text = f"**{score}** {get_score_emoji(score)}"
+                steps_text = f"{steps:,} 歩" if steps is not None else "--"
+                await message.reply(f":running: 活動スコア: {score_text}\n:footprints: 歩数: {steps_text}")
 
             elif handler_type == "report_morning":
                 data = await run_sync(oura.get_all_daily_data, get_jst_today())
@@ -207,9 +217,10 @@ class GeneralCog(commands.Cog):
                 await message.reply(content=title, embeds=embeds)
 
             elif handler_type == "report_noon":
-                activity = await run_sync(oura.get_activity, get_jst_today())
-                sleep = await run_sync(oura.get_sleep, get_jst_today())
-                sleep_details = await run_sync(oura.get_sleep_details, get_jst_today())
+                today = get_jst_today()
+                activity = await run_sync(oura.get_activity, today)
+                sleep = await run_sync(oura.get_sleep, today)
+                sleep_details = await run_sync(oura.get_sleep_details, today)
                 goal = settings.get_steps_goal()
                 title, sections, should_send = format_noon_report(
                     activity, goal, sleep_data=sleep, sleep_details=sleep_details
@@ -221,9 +232,10 @@ class GeneralCog(commands.Cog):
                 await message.reply(content=title, embeds=embeds)
 
             elif handler_type == "report_night":
-                readiness = await run_sync(oura.get_readiness, get_jst_today())
-                sleep = await run_sync(oura.get_sleep, get_jst_today())
-                activity = await run_sync(oura.get_activity, get_jst_today())
+                today = get_jst_today()
+                readiness = await run_sync(oura.get_readiness, today)
+                sleep = await run_sync(oura.get_sleep, today)
+                activity = await run_sync(oura.get_activity, today)
                 title, sections = format_night_report(readiness, sleep, activity)
                 embeds = [create_embed_from_section(s) for s in sections]
                 await message.reply(content=title, embeds=embeds)
@@ -245,9 +257,10 @@ class GeneralCog(commands.Cog):
                     await message.reply(":x: 目標歩数を数字で指定してください")
 
             elif handler_type == "advice":
-                readiness = await run_sync(oura.get_readiness, get_jst_today())
-                sleep = await run_sync(oura.get_sleep, get_jst_today())
-                activity = await run_sync(oura.get_activity, get_jst_today())
+                today = get_jst_today()
+                readiness = await run_sync(oura.get_readiness, today)
+                sleep = await run_sync(oura.get_sleep, today)
+                activity = await run_sync(oura.get_activity, today)
 
                 advice_text = generate_advice(
                     readiness_score=readiness.get("score") if readiness else None,
@@ -281,8 +294,15 @@ class GeneralCog(commands.Cog):
                     "スラッシュコマンドも使えます: `/help`"
                 )
 
-        except Exception as e:
-            await message.reply(f":x: エラーが発生しました: {str(e)}")
+        except Exception as exc:
+            diagnostic, error_reply = format_bot_error_reply(exc, "natural_language")
+            logger.warning("%s", diagnostic)
+
+        if error_reply is not None:
+            try:
+                await message.reply(error_reply)
+            except Exception as reply_exc:
+                logger.warning("%s", safe_diagnostic(reply_exc, provider="discord", operation="natural_language"))
 
 
 async def setup(bot: commands.Bot):
