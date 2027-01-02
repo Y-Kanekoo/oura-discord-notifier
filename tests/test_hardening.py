@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -267,7 +268,9 @@ class TestNullFieldFormatting:
             patch("cogs.report.get_oura_client", return_value=oura),
             patch("cogs.report.run_sync", new=mock_run_sync_graph),
             patch("cogs.report.settings") as mock_settings,
-            patch("cogs.report.asyncio.to_thread", new=AsyncMock(return_value=MagicMock())) as mock_to_thread,
+            patch(
+                "cogs.report.asyncio.to_thread", new=AsyncMock(return_value=io.BytesIO(b"fake_image_data"))
+            ) as mock_to_thread,
         ):
             mock_settings.get_steps_goal.return_value = 8000
             await cog.graph_command.callback(cog, interaction_graph, graph_type="combined", days=None)
