@@ -1,19 +1,23 @@
 """Oura OAuth トークンの解決と安全な保存。"""
 
 import logging
+import math
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import requests
 
-from diagnostics import suppress_http_debug_logs
+from diagnostics import OuraAuthError, OuraCredentialsError, suppress_http_debug_logs
 
 TOKEN_URL = "https://api.ouraring.com/oauth/token"
 USER_AGENT = "oura-discord-notifier/1.0"
 REPOSITORY = "Y-Kanekoo/oura-discord-notifier"
 KEYCHAIN_SERVICE = "oura-discord-notifier"
+DEFAULT_EXPIRES_IN = 300
+DEFAULT_REFRESH_FAILURE_COOLDOWN = 60.0
 logger = logging.getLogger(__name__)
 
 
@@ -58,8 +62,41 @@ def _save_keychain(name: str, value: str) -> bool:
         return False
 
 
+def _parse_expires_in(raw: object) -> int:
+    """expires_in を安全に正の整数秒へ変換する（不正時はデフォルト値へフォールバック）。"""
+    if raw is None or isinstance(raw, bool):
+        logger.warning(
+            "Oura OAuth の expires_in が不正なためデフォルト値(%d秒)を使用します",
+            DEFAULT_EXPIRES_IN,
+        )
+        return DEFAULT_EXPIRES_IN
+    try:
+        if isinstance(raw, int):
+            parsed = raw
+        elif isinstance(raw, (float, str)):
+            as_float = float(raw)
+            if not math.isfinite(as_float):
+                raise OverflowError("non-finite expires_in")
+            parsed = int(as_float)
+        else:
+            raise TypeError("unsupported expires_in type")
+    except (ValueError, TypeError, OverflowError):
+        logger.warning(
+            "Oura OAuth の expires_in が不正なためデフォルト値(%d秒)を使用します",
+            DEFAULT_EXPIRES_IN,
+        )
+        return DEFAULT_EXPIRES_IN
+    if parsed <= 0:
+        logger.warning(
+            "Oura OAuth の expires_in が0以下のためデフォルト値(%d秒)を使用します",
+            DEFAULT_EXPIRES_IN,
+        )
+        return DEFAULT_EXPIRES_IN
+    return parsed
+
+
 class TokenResolver:
-    """1プロセス内で最新のトークンを保持する。"""
+    """1プロセス内で最新のトークンを排他制御付きで保持する。"""
 
     def __init__(
         self,
@@ -69,15 +106,20 @@ class TokenResolver:
         access_token: str | None,
         expires_at: str | None = None,
         write_token: str | None = None,
+        refresh_failure_cooldown: float = DEFAULT_REFRESH_FAILURE_COOLDOWN,
     ) -> None:
+        self._lock = threading.RLock()
         self.client_id = client_id
         self.client_secret = client_secret
         self.refresh_token = refresh_token
         self.access_token = access_token
         self.write_token = write_token
+        self.refresh_failure_cooldown = refresh_failure_cooldown
+        self._failed_refresh_token: str | None = None
+        self._failed_refresh_at: float | None = None
         try:
-            self.expires_at = int(expires_at) if expires_at else None
-        except ValueError:
+            self.expires_at: int | None = int(expires_at) if expires_at else None
+        except (ValueError, TypeError):
             self.expires_at = None
 
     @classmethod
@@ -103,57 +145,84 @@ class TokenResolver:
         return bool(self.client_id and self.client_secret and self.refresh_token)
 
     def resolve(self) -> str:
-        if self.oauth_ready:
-            if self.access_token and self.expires_at and time.time() < self.expires_at - 60:
+        with self._lock:
+            if self.oauth_ready:
+                if self.access_token and self.expires_at and time.time() < self.expires_at - 60:
+                    return self.access_token
+                return self.refresh()
+            if self.access_token:
+                return self.access_token
+            raise OuraCredentialsError("Oura 認証情報が設定されていません")
+
+    def refresh_for_401(self, failed_access_token: str) -> str:
+        """401 応答時のリフレッシュ（他スレッドで更新済みなら POST を省略する）。"""
+        with self._lock:
+            if self.access_token and self.access_token != failed_access_token:
                 return self.access_token
             return self.refresh()
-        if self.access_token:
-            return self.access_token
-        raise ValueError("Oura 認証情報が設定されていません")
 
     def refresh(self) -> str:
-        if not self.oauth_ready:
-            raise ValueError("Oura OAuth 認証情報が揃っていません")
-        suppress_http_debug_logs()
-        try:
-            response = requests.post(
-                TOKEN_URL,
-                data={
-                    "grant_type": "refresh_token",
-                    "refresh_token": self.refresh_token,
-                    "client_id": self.client_id,
-                    "client_secret": self.client_secret,
-                },
-                headers={"User-Agent": USER_AGENT},
-                timeout=10,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            access_token = payload["access_token"]
-            refresh_token = payload["refresh_token"]
-            expires_in = int(payload["expires_in"])
+        with self._lock:
+            if not self.oauth_ready:
+                raise OuraCredentialsError("Oura OAuth 認証情報が揃っていません")
             if (
-                not isinstance(access_token, str)
-                or not access_token
-                or not isinstance(refresh_token, str)
-                or not refresh_token
-                or expires_in <= 0
+                self._failed_refresh_token is not None
+                and self._failed_refresh_token == self.refresh_token
+                and self._failed_refresh_at is not None
+                and (time.monotonic() - self._failed_refresh_at) < self.refresh_failure_cooldown
             ):
-                raise ValueError
-        except (requests.RequestException, KeyError, TypeError, ValueError):
-            raise RuntimeError("Oura OAuth の更新に失敗しました。再認可が必要な可能性があります") from None
+                raise OuraAuthError("Oura OAuth の更新に失敗しました。再認可が必要な可能性があります")
 
-        self.access_token = access_token
-        self.refresh_token = refresh_token
-        self.expires_at = int(time.time()) + expires_in
-        self._persist()
-        return access_token
+            suppress_http_debug_logs()
+            try:
+                response = requests.post(
+                    TOKEN_URL,
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": self.refresh_token,
+                        "client_id": self.client_id,
+                        "client_secret": self.client_secret,
+                    },
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=10,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise ValueError
+                access_token = payload["access_token"]
+                refresh_token = payload["refresh_token"]
+                if (
+                    not isinstance(access_token, str)
+                    or not access_token
+                    or not isinstance(refresh_token, str)
+                    or not refresh_token
+                ):
+                    raise ValueError
+            except (requests.RequestException, KeyError, TypeError, ValueError):
+                self._failed_refresh_token = self.refresh_token
+                self._failed_refresh_at = time.monotonic()
+                raise OuraAuthError("Oura OAuth の更新に失敗しました。再認可が必要な可能性があります") from None
 
-    def _persist(self) -> None:
+            # 単回使用リフレッシュトークンは発行済みのため、expires_in 不正でも破棄しない
+            expires_in = _parse_expires_in(payload.get("expires_in"))
+            expires_at = int(time.time()) + expires_in
+
+            # メモリを先に更新し、その後に永続化する（永続化失敗でも今回の実行は継続）
+            self.access_token = access_token
+            self.refresh_token = refresh_token
+            self.expires_at = expires_at
+            self._failed_refresh_token = None
+            self._failed_refresh_at = None
+
+            self._persist(access_token, refresh_token, expires_at)
+            return access_token
+
+    def _persist(self, access_token: str, refresh_token: str, expires_at: int) -> None:
         values = {
-            "OURA_REFRESH_TOKEN": self.refresh_token,
-            "OURA_ACCESS_TOKEN": self.access_token,
-            "OURA_ACCESS_TOKEN_EXPIRES_AT": str(self.expires_at),
+            "OURA_REFRESH_TOKEN": refresh_token,
+            "OURA_ACCESS_TOKEN": access_token,
+            "OURA_ACCESS_TOKEN_EXPIRES_AT": str(expires_at),
         }
         if os.environ.get("GITHUB_ACTIONS"):
             if not self.write_token:
