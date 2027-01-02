@@ -33,6 +33,7 @@ permissions:
 jobs:
   send-notification:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -55,30 +56,52 @@ jobs:
 
       - name: Determine notification type
         id: notify-type
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TYPE: ${{ github.event.inputs.type }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "type=${{ github.event.inputs.type }}" >> "$GITHUB_OUTPUT"
-          else
-            # スケジュール実行時はcron式から判定
-            CRON="${{ github.event.schedule }}"
-            case "$CRON" in
-              "30 22 * * *")
-                echo "type=morning" >> "$GITHUB_OUTPUT"
-                ;;
-              "13 4 * * *")
-                echo "type=noon" >> "$GITHUB_OUTPUT"
-                ;;
-              "30 14 * * *")
-                echo "type=night" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$INPUT_TYPE" in
+              morning|noon|night)
+                NOTIFY_TYPE="$INPUT_TYPE"
                 ;;
               *)
-                echo "type=morning" >> "$GITHUB_OUTPUT"
+                echo "Invalid notification type" >&2
+                exit 1
+                ;;
+            esac
+          else
+            # スケジュール実行時はcron式から判定
+            case "$EVENT_SCHEDULE" in
+              "30 22 * * *")
+                NOTIFY_TYPE="morning"
+                ;;
+              "13 4 * * *")
+                NOTIFY_TYPE="noon"
+                ;;
+              "30 14 * * *")
+                NOTIFY_TYPE="night"
+                ;;
+              *)
+                NOTIFY_TYPE="morning"
                 ;;
             esac
           fi
 
+          case "$NOTIFY_TYPE" in
+            morning|noon|night)
+              printf 'type=%s\n' "$NOTIFY_TYPE" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unexpected notification type" >&2
+              exit 1
+              ;;
+          esac
+
       - name: Send notification
         env:
+          NOTIFY_TYPE: ${{ steps.notify-type.outputs.type }}
           OURA_CLIENT_ID: ${{ secrets.OURA_CLIENT_ID }}
           OURA_CLIENT_SECRET: ${{ secrets.OURA_CLIENT_SECRET }}
           OURA_REFRESH_TOKEN: ${{ secrets.OURA_REFRESH_TOKEN }}
@@ -90,5 +113,12 @@ jobs:
           TARGET_WAKE_TIME: ${{ vars.TARGET_WAKE_TIME || '07:00' }}
           TZ: Asia/Tokyo
         run: |
+          case "$NOTIFY_TYPE" in
+            morning|noon|night) ;;
+            *)
+              echo "Invalid notification type" >&2
+              exit 1
+              ;;
+          esac
           cd src
-          python main.py --type ${{ steps.notify-type.outputs.type }}
+          python main.py --type "$NOTIFY_TYPE"
